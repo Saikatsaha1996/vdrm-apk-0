@@ -4,7 +4,8 @@ plugins {
 
 android {
     namespace 'com.example.vdrmbridge'
-    compileSdk 34
+    compileSdk 35
+    ndkVersion "29.0.14206865"
 
     defaultConfig {
         applicationId "com.example.vdrmbridge"
