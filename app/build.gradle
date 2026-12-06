@@ -3,6 +3,9 @@ plugins {
 }
 
 android {
+    buildFeatures {
+        aidl true
+    }
     namespace 'com.example.vdrmbridge'
     compileSdk 35
     ndkVersion "29.0.14206865"

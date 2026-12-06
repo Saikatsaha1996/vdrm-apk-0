@@ -1,4 +1,5 @@
-cmake_minimum_required(VERSION 3.10)
-project(screen_bridge C)
-add_library(screen_bridge SHARED screen_bridge.c)
+cmake_minimum_required(VERSION 3.22.1)
+project(vdrm_bridge C)
+add_library(screen_bridge SHARED screen_bridge.c vdrm_broker.c)
+target_compile_options(screen_bridge PRIVATE -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(screen_bridge log)

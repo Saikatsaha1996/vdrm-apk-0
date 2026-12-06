@@ -7,6 +7,7 @@
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -138,68 +139,188 @@ static int create_anon_memfd(const char *name, size_t size) {
     return fd;
 }
 
-static void *bridge_rx_loop(void *arg) {
-    (void)arg;
-    const char *sock_path = getenv("VDRM_SOCK_PATH");
-    if (!sock_path || !sock_path[0]) return NULL;
 
-    unlink(sock_path);
-    int sfd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (sfd < 0) return NULL;
+/*
+ * APK broker protocol:
+ *   abstract AF_UNIX SOCK_SEQPACKET
+ *   first packet: role 'C'
+ *   subsequent packets: vdrm_frame_meta_t + SCM_RIGHTS(memfd)
+ */
+
+static int connect_vdrm_consumer(void)
+{
+    const char *name = getenv("VDRM_BRIDGE_SOCKET");
+
+    if (!name || !name[0])
+        name = "vdrm_bridge_v1";
+
+    size_t name_len = strlen(name);
+
+    if (name_len == 0 ||
+        name_len >= sizeof(((struct sockaddr_un *)0)->sun_path))
+        return -1;
+
+    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return -1;
 
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
+    addr.sun_path[0] = '\0';
+    memcpy(addr.sun_path + 1, name, name_len);
 
-    if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        real_close(sfd);
-        return NULL;
+    socklen_t addr_len =
+        (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + name_len);
+
+    if (connect(fd, (struct sockaddr *)&addr, addr_len) < 0) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
     }
 
-    while (1) {
-        vdrm_frame_meta_t meta;
-        struct iovec iov = { .iov_base = &meta, .iov_len = sizeof(meta) };
-        char cmsg_buf[CMSG_SPACE(sizeof(int))];
-        memset(cmsg_buf, 0, sizeof(cmsg_buf));
-
-        struct msghdr msg;
-        memset(&msg, 0, sizeof(msg));
-        msg.msg_iov = &iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = cmsg_buf;
-        msg.msg_controllen = sizeof(cmsg_buf);
-
-        ssize_t n = recvmsg(sfd, &msg, 0);
-        if (n <= 0) continue;
-
-        int recv_fd = -1;
-        for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
-            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
-                memcpy(&recv_fd, CMSG_DATA(cmsg), sizeof(int));
-                break;
-            }
-        }
-        if (recv_fd < 0) continue;
-
-        pthread_mutex_lock(&latest_lock);
-        if (latest_screen_fd >= 0) real_close(latest_screen_fd);
-        latest_screen_fd = recv_fd;
-        latest_w = meta.width;
-        latest_h = meta.height;
-        latest_pitch = meta.pitch;
-        latest_size = (size_t)meta.size;
-        pthread_mutex_unlock(&latest_lock);
+    if (send(fd, "C", 1, MSG_NOSIGNAL) != 1) {
+        int saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
     }
+
+    return fd;
 }
 
-static void ensure_bridge_rx(void) {
-    const char *sock_path = getenv("VDRM_SOCK_PATH");
-    if (!sock_path || !sock_path[0]) return;
-    if (!rx_started) {
-        rx_started = 1;
-        pthread_create(&rx_thread, NULL, bridge_rx_loop, NULL);
+static void *bridge_rx_loop(void *arg)
+{
+    (void)arg;
+    init_hooks();
+
+    for (;;) {
+        int sfd = connect_vdrm_consumer();
+
+        if (sfd < 0) {
+            usleep(500000);
+            continue;
+        }
+
+        fprintf(stderr, "[vdrm] Connected to APK broker as Consumer\n");
+
+        for (;;) {
+            vdrm_frame_meta_t meta;
+            memset(&meta, 0, sizeof(meta));
+
+            struct iovec iov = {
+                .iov_base = &meta,
+                .iov_len = sizeof(meta)
+            };
+
+            char cmsg_buf[CMSG_SPACE(sizeof(int) * 4)];
+            memset(cmsg_buf, 0, sizeof(cmsg_buf));
+
+            struct msghdr msg;
+            memset(&msg, 0, sizeof(msg));
+            msg.msg_iov = &iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cmsg_buf;
+            msg.msg_controllen = sizeof(cmsg_buf);
+
+            ssize_t n = recvmsg(sfd, &msg, MSG_CMSG_CLOEXEC);
+
+            if (n < 0 && errno == EINTR)
+                continue;
+
+            if (n <= 0)
+                break;
+
+            int recv_fd = -1;
+
+            for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+                 cmsg != NULL;
+                 cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+
+                if (cmsg->cmsg_level != SOL_SOCKET ||
+                    cmsg->cmsg_type != SCM_RIGHTS)
+                    continue;
+
+                size_t bytes = cmsg->cmsg_len - CMSG_LEN(0);
+                size_t count = bytes / sizeof(int);
+                int *fds = (int *)CMSG_DATA(cmsg);
+
+                for (size_t i = 0; i < count; i++) {
+                    if (recv_fd < 0)
+                        recv_fd = fds[i];
+                    else
+                        close(fds[i]);
+                }
+            }
+
+            if (n != (ssize_t)sizeof(meta) ||
+                (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
+                recv_fd < 0) {
+                if (recv_fd >= 0)
+                    close(recv_fd);
+                continue;
+            }
+
+            if (meta.width == 0 || meta.height == 0 ||
+                meta.width > 8192 || meta.height > 8192 ||
+                meta.pitch < meta.width * 4U ||
+                meta.size == 0 ||
+                meta.size > 256ULL * 1024ULL * 1024ULL ||
+                meta.size < (uint64_t)meta.pitch * meta.height) {
+                close(recv_fd);
+                continue;
+            }
+
+            struct stat st;
+            if (fstat(recv_fd, &st) < 0 ||
+                st.st_size < 0 ||
+                (uint64_t)st.st_size < meta.size) {
+                close(recv_fd);
+                continue;
+            }
+
+            pthread_mutex_lock(&latest_lock);
+
+            int old_fd = latest_screen_fd;
+            latest_screen_fd = recv_fd;
+            latest_w = meta.width;
+            latest_h = meta.height;
+            latest_pitch = meta.pitch;
+            latest_size = (size_t)meta.size;
+
+            pthread_mutex_unlock(&latest_lock);
+
+            if (old_fd >= 0)
+                close(old_fd);
+
+            fprintf(stderr,
+                    "[vdrm] Frame received: %ux%u pitch=%u size=%llu\n",
+                    meta.width, meta.height, meta.pitch,
+                    (unsigned long long)meta.size);
+        }
+
+        close(sfd);
+        fprintf(stderr, "[vdrm] Broker connection lost; reconnecting\n");
+        usleep(300000);
+    }
+
+    return NULL;
+}
+
+static void ensure_bridge_rx(void)
+{
+    if (__sync_bool_compare_and_swap(&rx_started, 0, 1)) {
+        int rc = pthread_create(&rx_thread, NULL, bridge_rx_loop, NULL);
+
+        if (rc != 0) {
+            rx_started = 0;
+            fprintf(stderr, "[vdrm] Cannot start receiver thread: %d\n", rc);
+            return;
+        }
+
         pthread_detach(rx_thread);
+        fprintf(stderr, "[vdrm] Consumer receiver thread started\n");
     }
 }
 
